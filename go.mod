@@ -1,3 +1,3 @@
-module nvitop-helper
+module nvihelper
 
 go 1.22

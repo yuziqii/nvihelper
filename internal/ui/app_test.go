@@ -1,11 +1,13 @@
 package ui
 
 import (
+	"errors"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
-	"nvitop-helper/internal/model"
+	"nvihelper/internal/model"
 )
 
 func TestRenderSectionsRespectNarrowWidth(t *testing.T) {
@@ -144,5 +146,52 @@ func TestSelectedProcessHighlightsMatchingGPU(t *testing.T) {
 	}
 	if strings.Contains(stripANSI(gpu0Line), "▶GPU 0") {
 		t.Fatalf("unexpected highlight on non-selected GPU row: %q", stripANSI(gpu0Line))
+	}
+}
+
+func TestTerminateProcessFallsBackToSudo(t *testing.T) {
+	oldSignalKill := signalKill
+	oldRequestElevatedKill := requestElevatedKill
+	defer func() {
+		signalKill = oldSignalKill
+		requestElevatedKill = oldRequestElevatedKill
+	}()
+
+	signalKill = func(pid int, sig syscall.Signal) error {
+		return syscall.EPERM
+	}
+	sudoCalled := false
+	requestElevatedKill = func(a *app, process model.GPUProcess) error {
+		sudoCalled = true
+		return nil
+	}
+
+	message := (&app{}).terminateProcess(model.GPUProcess{PID: 1234, User: "other"})
+	if !sudoCalled {
+		t.Fatal("expected sudo fallback to be attempted")
+	}
+	if !strings.Contains(message, "via sudo") {
+		t.Fatalf("expected sudo success message, got %q", message)
+	}
+}
+
+func TestTerminateProcessSuggestsRunningWithSudo(t *testing.T) {
+	oldSignalKill := signalKill
+	oldRequestElevatedKill := requestElevatedKill
+	defer func() {
+		signalKill = oldSignalKill
+		requestElevatedKill = oldRequestElevatedKill
+	}()
+
+	signalKill = func(pid int, sig syscall.Signal) error {
+		return syscall.EPERM
+	}
+	requestElevatedKill = func(a *app, process model.GPUProcess) error {
+		return errors.New("sudo password required")
+	}
+
+	message := (&app{}).terminateProcess(model.GPUProcess{PID: 1234, User: "alice"})
+	if !strings.Contains(message, "enter your sudo password") {
+		t.Fatalf("expected sudo guidance, got %q", message)
 	}
 }

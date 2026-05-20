@@ -1,25 +1,30 @@
 package ui
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"os/signal"
-	"unicode/utf8"
+	"os/exec"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
+	"unicode/utf8"
 	"unsafe"
 
-	"nvitop-helper/internal/model"
-	"nvitop-helper/internal/nvidia"
-	"nvitop-helper/internal/proc"
+	"nvihelper/internal/model"
+	"nvihelper/internal/nvidia"
+	"nvihelper/internal/proc"
 )
 
 const refreshInterval = 2 * time.Second
 
 const (
 	resetViewportState = "\x1b[?6l\x1b[?69l\x1b[r"
-	clearAndHome       = "\x1b[H\x1b[2J"
+	homeCursor         = "\x1b[H"
+	clearScreen        = "\x1b[2J"
+	clearToEnd         = "\x1b[J"
 	softReset          = "\x1b[!p"
 )
 
@@ -44,6 +49,29 @@ const (
 	ansiHeaderRow = "\x1b[48;5;236m\x1b[38;5;255m"
 )
 
+var signalKill = func(pid int, sig syscall.Signal) error {
+	return syscall.Kill(pid, sig)
+}
+
+var sudoTerminateInteractive = func(pid int) error {
+	cmd := exec.Command(
+		"sudo",
+		"-p",
+		fmt.Sprintf("Password to terminate PID %d: ", pid),
+		"kill",
+		"-TERM",
+		strconv.Itoa(pid),
+	)
+	cmd.Stdin = os.Stdin
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	return cmd.Run()
+}
+
+var requestElevatedKill = func(a *app, process model.GPUProcess) error {
+	return a.promptForElevatedKill(process)
+}
+
 type keyEvent int
 
 const (
@@ -58,15 +86,16 @@ const (
 )
 
 type app struct {
-	state      model.Snapshot
-	selected   int
-	confirming bool
-	statusLine string
-	errLine    string
-	width      int
-	height     int
-	stdinFd    int
-	term       termState
+	state           model.Snapshot
+	selected        int
+	confirming      bool
+	statusLine      string
+	errLine         string
+	width           int
+	height          int
+	stdinFd         int
+	term            termState
+	keyReaderPaused bool
 }
 
 type termState struct {
@@ -99,7 +128,7 @@ func Run() error {
 
 	keyCh := make(chan keyEvent, 16)
 	errCh := make(chan error, 1)
-	go readKeys(application.stdinFd, keyCh, errCh)
+	go readKeys(application.stdinFd, keyCh, errCh, &application.keyReaderPaused)
 
 	resizeCh := make(chan os.Signal, 1)
 	signal.Notify(resizeCh, syscall.SIGWINCH)
@@ -198,13 +227,75 @@ func (a *app) killSelected() {
 	}
 
 	process := a.state.Processes[a.selected]
-	if err := syscall.Kill(process.PID, syscall.SIGTERM); err != nil {
-		a.statusLine = fmt.Sprintf("SIGTERM failed for PID %d: %v", process.PID, err)
-		return
+	message := a.terminateProcess(process)
+	a.refresh()
+	a.statusLine = message
+}
+
+func (a *app) terminateProcess(process model.GPUProcess) string {
+	if err := signalKill(process.PID, syscall.SIGTERM); err == nil {
+		return fmt.Sprintf("Sent SIGTERM to PID %d", process.PID)
+	} else if !errors.Is(err, syscall.EPERM) {
+		return fmt.Sprintf("SIGTERM failed for PID %d: %v", process.PID, err)
 	}
 
-	a.statusLine = fmt.Sprintf("Sent SIGTERM to PID %d", process.PID)
-	a.refresh()
+	if err := requestElevatedKill(a, process); err == nil {
+		return fmt.Sprintf("Sent SIGTERM to PID %d via sudo", process.PID)
+	} else if errors.Is(err, exec.ErrNotFound) {
+		return "sudo is not available on this system"
+	}
+
+	return elevatedKillHint(process)
+}
+
+func elevatedKillHint(process model.GPUProcess) string {
+	owner := process.User
+	if owner == "" || owner == "-" {
+		owner = "another user"
+	}
+
+	return fmt.Sprintf("PID %d belongs to %s. Retry and enter your sudo password to terminate it.", process.PID, owner)
+}
+
+func (a *app) promptForElevatedKill(process model.GPUProcess) (err error) {
+	if err = a.suspendForShellPrompt(); err != nil {
+		return err
+	}
+	defer func() {
+		resumeErr := a.resumeAfterShellPrompt()
+		if err == nil && resumeErr != nil {
+			err = resumeErr
+		}
+	}()
+
+	owner := process.User
+	if owner == "" || owner == "-" {
+		owner = "another user"
+	}
+
+	_, _ = fmt.Fprintf(os.Stdout, "\nRequesting sudo to terminate PID %d owned by %s.\n", process.PID, owner)
+	err = sudoTerminateInteractive(process.PID)
+	_, _ = fmt.Fprintln(os.Stdout)
+	return err
+}
+
+func (a *app) suspendForShellPrompt() error {
+	a.keyReaderPaused = true
+	a.disableRawMode()
+	_, err := os.Stdout.WriteString("\x1b[?25h\x1b[?1049l\r\n")
+	return err
+}
+
+func (a *app) resumeAfterShellPrompt() error {
+	a.keyReaderPaused = false
+	if err := a.enterAltScreen(); err != nil {
+		return err
+	}
+	if err := a.enableRawMode(); err != nil {
+		return err
+	}
+	a.updateWindowSize()
+	return nil
 }
 
 func (a *app) render() {
@@ -220,10 +311,16 @@ func (a *app) render() {
 	if processHeight < 8 {
 		processHeight = 8
 	}
-	processPanel := a.renderProcesses(processHeight)
+
+	var processPanel string
+	if a.confirming && len(a.state.Processes) > 0 && a.selected < len(a.state.Processes) {
+		processPanel = a.renderConfirmModal(processHeight)
+	} else {
+		processPanel = a.renderProcesses(processHeight)
+	}
 
 	builder.WriteString(resetViewportState)
-	builder.WriteString(clearAndHome)
+	builder.WriteString(homeCursor)
 	builder.WriteString(header)
 	builder.WriteString("\n")
 	builder.WriteString(gpuPanel)
@@ -231,11 +328,13 @@ func (a *app) render() {
 	builder.WriteString(processPanel)
 	builder.WriteString("\n")
 	builder.WriteString(footer)
+	builder.WriteString(ansiReset)
+	builder.WriteString(clearToEnd)
 	_, _ = os.Stdout.WriteString(builder.String())
 }
 
 func (a *app) renderHeader() string {
-	left := fmt.Sprintf(" nvitop-helper  monitor  %d GPU(s) ", len(a.state.GPUs))
+	left := fmt.Sprintf(" nvihelper  monitor  %d GPU(s) ", len(a.state.GPUs))
 	right := "Delete TERM  Enter confirm  Esc cancel  r refresh  q quit "
 	line := joinLeftRight(left, right, a.width)
 	if a.width < 72 {
@@ -321,13 +420,87 @@ func (a *app) renderProcesses(maxHeight int) string {
 	return renderPanel(title, lines, a.width)
 }
 
+func (a *app) renderConfirmModal(processHeight int) string {
+	process := a.state.Processes[a.selected]
+	innerWidth := a.width - 4
+	if innerWidth < 30 {
+		innerWidth = 30
+	}
+
+	gpuLabel := "GPU " + process.GPUIndex
+	if process.GPUIndex == "" {
+		gpuLabel = "N/A"
+	}
+	memLabel := process.UsedGPUMemory
+	if memLabel == "" || memLabel == "-" {
+		memLabel = "N/A"
+	}
+	userLabel := process.User
+	if userLabel == "" || userLabel == "-" {
+		userLabel = "unknown"
+	}
+
+	title := " ⚠  CONFIRM KILL  "
+	detailLines := []string{
+		"",
+		"  " + colorize("PID:", ansiBold, ansiYellow) + fmt.Sprintf("     %d", process.PID),
+		"  " + colorize("Process:", ansiBold, ansiYellow) + fmt.Sprintf("  %s", process.ProcessName),
+		"  " + colorize("User:", ansiBold, ansiYellow) + fmt.Sprintf("    %s", userLabel),
+		"  " + colorize("GPU:", ansiBold, ansiYellow) + fmt.Sprintf("     %s", gpuLabel),
+		"  " + colorize("Memory:", ansiBold, ansiYellow) + fmt.Sprintf("  %s MiB", memLabel),
+		"",
+	}
+
+	cmd := strings.TrimSpace(process.Command)
+	if cmd != "" && cmd != "-" {
+		detailLines = append(detailLines, "  Command: "+truncatePlain(cmd, max(10, innerWidth-14)))
+		detailLines = append(detailLines, "")
+	}
+
+	// Build the button bar
+	enterBtn := colorize("  [ Enter ]  ", ansiAlertBG, ansiWhite, ansiBold) + " Confirm SIGTERM"
+	escBtn := colorize("  [ Esc ]  ", ansiStatusBG, ansiWhite) + " Cancel"
+	btnLine := "  " + enterBtn + "     " + escBtn
+	if visibleWidth(btnLine) > innerWidth {
+		enterBtn = colorize("  [Enter]  ", ansiAlertBG, ansiWhite, ansiBold)
+		escBtn = colorize("  [Esc]  ", ansiStatusBG, ansiWhite)
+		btnLine = "  " + enterBtn + " " + colorize("Confirm", ansiWhite, ansiBold) + "    " + escBtn + " " + colorize("Cancel", ansiSlate)
+		if visibleWidth(btnLine) > innerWidth {
+			btnLine = "  " + enterBtn + " " + colorize("Confirm", ansiWhite, ansiBold) + "  " + escBtn + " " + colorize("Cancel", ansiSlate)
+		}
+	}
+
+	// Build modal box content
+	modalLines := make([]string, 0, len(detailLines)+6)
+	modalLines = append(modalLines, "")
+	for _, line := range detailLines {
+		modalLines = append(modalLines, padVisibleRight(line, innerWidth))
+	}
+	modalLines = append(modalLines, padVisibleRight(btnLine, innerWidth))
+	modalLines = append(modalLines, "")
+
+	// Calculate vertical centering
+	modalHeight := len(modalLines) + 2
+	emptyLines := processHeight - modalHeight
+	if emptyLines < 0 {
+		emptyLines = 0
+	}
+	topPad := emptyLines / 2
+
+	lines := make([]string, 0, processHeight)
+	for i := 0; i < topPad; i++ {
+		lines = append(lines, strings.Repeat(" ", a.width-2))
+	}
+	lines = append(lines, renderPanel(title, modalLines, a.width))
+	for i := 0; i < processHeight-topPad-modalHeight; i++ {
+		lines = append(lines, strings.Repeat(" ", a.width-2))
+	}
+
+	return strings.Join(lines, "\n")
+}
+
 func (a *app) renderFooter() string {
 	parts := []string{colorize(padVisibleRight(a.fitLine(a.statusLine, a.width), a.width), ansiStatusBG, ansiWhite)}
-	if a.confirming && len(a.state.Processes) > 0 && a.selected < len(a.state.Processes) {
-		process := a.state.Processes[a.selected]
-		prompt := fmt.Sprintf(" Confirm SIGTERM for PID %d (%s)? Press Enter to continue or Esc/Delete to cancel. ", process.PID, process.ProcessName)
-		parts = append(parts, colorize(padVisibleRight(a.fitLine(prompt, a.width), a.width), ansiAlertBG, ansiWhite, ansiBold))
-	}
 	if a.errLine != "" {
 		errLine := " Error: " + a.errLine + " "
 		parts = append(parts, colorize(padVisibleRight(a.fitLine(errLine, a.width), a.width), ansiAlertBG, ansiWhite))
@@ -735,13 +908,15 @@ func max(a, b int) int {
 }
 
 func (a *app) enterAltScreen() error {
-	_, err := os.Stdout.WriteString("\x1b[?1049h" + softReset + resetViewportState + clearAndHome + "\x1b[?25l")
+	// Only enter alt screen and hide cursor, do NOT clear screen or move cursor.
+	_, err := os.Stdout.WriteString("\x1b[?1049h\x1b[?25l")
 	return err
 }
 
 func (a *app) restoreTerminal() {
 	a.disableRawMode()
-	_, _ = os.Stdout.WriteString(resetViewportState + "\x1b[?25h\x1b[?1049l")
+	// Only exit alt screen and restore cursor, do NOT clear screen or move cursor.
+	_, _ = os.Stdout.WriteString("\x1b[?25h\x1b[?1049l")
 }
 
 func (a *app) enableRawMode() error {
@@ -785,10 +960,32 @@ func (a *app) updateWindowSize() {
 	a.height = int(ws.rows)
 }
 
-func readKeys(fd int, keyCh chan<- keyEvent, errCh chan<- error) {
+func readKeys(stdinFd int, keyCh chan<- keyEvent, errCh chan<- error, paused *bool) {
 	buffer := make([]byte, 32)
 	for {
-		n, err := syscall.Read(fd, buffer)
+		if *paused {
+			time.Sleep(50 * time.Millisecond)
+			continue
+		}
+
+		// Use select with 100ms timeout to allow checking the paused flag regularly
+		readFds := &syscall.FdSet{}
+		readFds.Bits[stdinFd/64] |= 1 << (uint(stdinFd) % 64)
+		timeout := &syscall.Timeval{Sec: 0, Usec: 100000} // 100ms
+
+		n, err := syscall.Select(stdinFd+1, readFds, nil, nil, timeout)
+		if err != nil {
+			if err == syscall.EINTR {
+				continue
+			}
+			errCh <- err
+			return
+		}
+		if n == 0 {
+			continue // timeout, check paused flag again
+		}
+
+		n, err = syscall.Read(stdinFd, buffer)
 		if err != nil {
 			if err == syscall.EINTR {
 				continue

@@ -9,7 +9,7 @@ import (
 	"strconv"
 	"strings"
 
-	"nvitop-helper/internal/model"
+	"nvihelper/internal/model"
 )
 
 const gpuQuery = "index,uuid,name,temperature.gpu,utilization.gpu,memory.used,memory.total"

@@ -7,7 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"nvitop-helper/internal/model"
+	"nvihelper/internal/model"
 )
 
 func EnrichProcesses(processes []model.GPUProcess) []model.GPUProcess {
