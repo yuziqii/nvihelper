@@ -1,6 +1,7 @@
 # nvihelper
 
-Small Linux-only NVIDIA GPU terminal helper focused on one missing workflow from nvitop: selecting an active GPU process and sending `SIGTERM` directly from the UI.
+Lightweight NVIDIA GPU monitor and process manager in the terminal.  
+View GPU status, select active processes, and send `SIGTERM` with a single keystroke — no mouse needed.
 
 ## Scope
 
